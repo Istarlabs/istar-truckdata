@@ -23,6 +23,12 @@ find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 # And zlib inflates them, with the size of the output under the library's control (Qt's qUncompress has none).
 find_package(ZLIB REQUIRED)
 
+# Istar::ByteReader: https://github.com/Istarlabs/istar-common. An application that uses it as well has added it
+# already.
+if(NOT TARGET Istar::Core)
+    add_subdirectory(external/istar-common)
+endif()
+
 add_library(istar-truckdata STATIC
     src/truckdata/game.h
     src/truckdata/logging.cpp
@@ -55,7 +61,7 @@ add_library(IstarTruckData::TruckData ALIAS istar-truckdata)
 # std::expected
 target_compile_features(istar-truckdata PUBLIC cxx_std_23)
 target_include_directories(istar-truckdata PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(istar-truckdata PUBLIC Qt6::Core PRIVATE OpenSSL::Crypto ZLIB::ZLIB)
+target_link_libraries(istar-truckdata PUBLIC Qt6::Core PRIVATE OpenSSL::Crypto ZLIB::ZLIB Istar::Core)
 # Linked into a shared library or a position-independent executable as well.
 set_target_properties(istar-truckdata PROPERTIES POSITION_INDEPENDENT_CODE ON)
 

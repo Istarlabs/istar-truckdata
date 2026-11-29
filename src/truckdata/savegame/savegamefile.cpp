@@ -4,6 +4,8 @@
 #include "truckdata/savegame/savegamefile.h"
 #include "truckdata/internal/inflate.h"
 
+#include <istar/core/bytereader.h>
+
 #include <QRegularExpression>
 #include <QtEndian>
 
@@ -11,7 +13,6 @@
 
 #include <array>
 #include <bit>
-#include <cstring>
 #include <memory>
 
 using namespace Qt::StringLiterals;
@@ -45,118 +46,61 @@ namespace TruckData::SaveGame
             return reinterpret_cast<unsigned char*>(data); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
         }
 
-        /// Reads the little-endian values of a BSII file front to back, and remembers when it ran out.
-        class Reader
+        /// A BSII file is read front to back with Istar::ByteReader, which remembers when it ran out. What only SII
+        /// has - its texts, tokens and ids - is read by the functions below.
+        using Istar::ByteReader;
+
+        /// A text with its length as 32 bits in front.
+        QString readString(ByteReader& reader)
         {
-        public:
-            explicit Reader(QByteArrayView data) : m_data(data)
-            {
-            }
+            return reader.readPrefixedUtf8<quint32>();
+        }
 
-            [[nodiscard]] bool atEnd() const
-            {
-                return m_position >= m_data.size();
-            }
+        /// A name packed into 64 bits: up to twelve characters of "0-9a-z_", in base 38 with 0 for "none".
+        QString readToken(ByteReader& reader)
+        {
+            static constexpr std::string_view Characters = "0123456789abcdefghijklmnopqrstuvwxyz_";
+            auto value = reader.read<quint64>();
+            QString result;
 
-            [[nodiscard]] bool failed() const
+            while (value != 0)
             {
-                return m_failed;
-            }
+                --value;
+                const auto digit = value % 38;
 
-            template <typename T>
-            T read()
-            {
-                T value{};
-
-                if (!take(sizeof(T)))
+                // Base 38 with 37 characters: the last digit names none, and only a damaged file has it.
+                if (digit >= Characters.size())
                 {
-                    return value;
-                }
-
-                std::memcpy(&value, m_data.constData() + m_position - static_cast<qsizetype>(sizeof(T)), sizeof(T));
-                return qFromLittleEndian(value);
-            }
-
-            void skip(qsizetype count)
-            {
-                take(count);
-            }
-
-            QString string()
-            {
-                const auto length = static_cast<qsizetype>(read<quint32>());
-
-                if (!take(length))
-                {
+                    reader.fail();
                     return {};
                 }
 
-                return QString::fromUtf8(m_data.constData() + m_position - length, length);
+                result.append(QLatin1Char(Characters.at(digit)));
+                value /= 38;
             }
 
-            /// A name packed into 64 bits: up to twelve characters of "0-9a-z_", in base 38 with 0 for "none".
-            QString token()
+            return result;
+        }
+
+        /// A unit's id: its parts as tokens joined by dots, or 0xFF and a number for a nameless one.
+        QString readId(ByteReader& reader)
+        {
+            const auto parts = reader.read<quint8>();
+
+            if (parts == 0xFF)
             {
-                static constexpr std::string_view Characters = "0123456789abcdefghijklmnopqrstuvwxyz_";
-                auto value = read<quint64>();
-                QString result;
-
-                while (value != 0)
-                {
-                    --value;
-                    const auto digit = value % 38;
-
-                    // Base 38 with 37 characters: the last digit names none, and only a damaged file has it.
-                    if (digit >= Characters.size())
-                    {
-                        m_failed = true;
-                        return {};
-                    }
-
-                    result.append(QLatin1Char(Characters.at(digit)));
-                    value /= 38;
-                }
-
-                return result;
+                return u"_nameless."_s + QString::number(reader.read<quint64>(), 16);
             }
 
-            /// A unit's id: its parts as tokens joined by dots, or 0xFF and a number for a nameless one.
-            QString id()
+            QStringList names;
+
+            for (quint8 i = 0; i < parts; ++i)
             {
-                const auto parts = read<quint8>();
-
-                if (parts == 0xFF)
-                {
-                    return u"_nameless."_s + QString::number(read<quint64>(), 16);
-                }
-
-                QStringList names;
-
-                for (quint8 i = 0; i < parts; ++i)
-                {
-                    names.append(token());
-                }
-
-                return names.join(u'.');
+                names.append(readToken(reader));
             }
 
-        private:
-            bool take(qsizetype count)
-            {
-                if (m_failed || count < 0 || m_position + count > m_data.size())
-                {
-                    m_failed = true;
-                    return false;
-                }
-
-                m_position += count;
-                return true;
-            }
-
-            QByteArrayView m_data;
-            qsizetype m_position = 0;
-            bool m_failed = false;
-        };
+            return names.join(u'.');
+        }
 
         struct Field
         {
@@ -173,7 +117,7 @@ namespace TruckData::SaveGame
         };
 
         template <typename T>
-        QVariantList readList(Reader& reader)
+        QVariantList readList(ByteReader& reader)
         {
             QVariantList list;
             const auto count = reader.read<quint32>();
@@ -187,13 +131,13 @@ namespace TruckData::SaveGame
         }
 
         /// One value of a data block. Vectors, quaternions and placements are skipped: nothing here uses them.
-        std::expected<QVariant, SiiError> readValue(Reader& reader, const Field& field)
+        std::expected<QVariant, SiiError> readValue(ByteReader& reader, const Field& field)
         {
             // The fixed sizes of the skipped kinds, in bytes, and the size of one element of their lists.
             switch (field.type)
             {
                 case 0x01:
-                    return reader.string();
+                    return readString(reader);
                 case 0x02:
                 {
                     QVariantList list;
@@ -201,13 +145,13 @@ namespace TruckData::SaveGame
 
                     for (quint32 i = 0; i < count && !reader.failed(); ++i)
                     {
-                        list.append(reader.string());
+                        list.append(readString(reader));
                     }
 
                     return list;
                 }
                 case 0x03:
-                    return reader.token();
+                    return readToken(reader);
                 case 0x04:
                 {
                     QVariantList list;
@@ -215,7 +159,7 @@ namespace TruckData::SaveGame
 
                     for (quint32 i = 0; i < count && !reader.failed(); ++i)
                     {
-                        list.append(reader.token());
+                        list.append(readToken(reader));
                     }
 
                     return list;
@@ -280,7 +224,7 @@ namespace TruckData::SaveGame
                 case 0x39:
                 case 0x3B:
                 case 0x3D:
-                    return reader.id();
+                    return readId(reader);
                 case 0x3A:
                 case 0x3C:
                 case 0x3E:
@@ -290,7 +234,7 @@ namespace TruckData::SaveGame
 
                     for (quint32 i = 0; i < count && !reader.failed(); ++i)
                     {
-                        list.append(reader.id());
+                        list.append(readId(reader));
                     }
 
                     return list;
@@ -305,7 +249,7 @@ namespace TruckData::SaveGame
 
         /// The fields of a structure definition, after its number and name: each a value type and a name, up to a
         /// value type of 0. An ordinal (0x37) also brings the names of its values.
-        QList<Field> readFields(Reader& reader)
+        QList<Field> readFields(ByteReader& reader)
         {
             QList<Field> fields;
 
@@ -319,7 +263,7 @@ namespace TruckData::SaveGame
                     break;
                 }
 
-                field.name = reader.string();
+                field.name = readString(reader);
 
                 if (field.type == 0x37)
                 {
@@ -328,7 +272,7 @@ namespace TruckData::SaveGame
                     for (quint32 i = 0; i < count && !reader.failed(); ++i)
                     {
                         const auto value = reader.read<quint32>();
-                        field.ordinals.insert(value, reader.string());
+                        field.ordinals.insert(value, readString(reader));
                     }
                 }
 
@@ -507,7 +451,7 @@ namespace TruckData::SaveGame
 
     std::expected<SiiDocument, SiiError> parseBinary(const QByteArray& data)
     {
-        Reader reader(data);
+        ByteReader reader(data);
 
         if (reader.read<quint32>() != qFromLittleEndian<quint32>("BSII"))
         {
@@ -532,7 +476,7 @@ namespace TruckData::SaveGame
 
                 const auto number = reader.read<quint32>();
                 Structure structure;
-                structure.name = reader.string();
+                structure.name = readString(reader);
                 structure.fields = readFields(reader);
                 structures.insert(number, structure);
                 continue;
@@ -547,7 +491,7 @@ namespace TruckData::SaveGame
 
             SiiUnit unit;
             unit.type = structure->name;
-            unit.id = reader.id();
+            unit.id = readId(reader);
 
             for (const Field& field : structure->fields)
             {
