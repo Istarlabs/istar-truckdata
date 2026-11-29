@@ -1,0 +1,3 @@
+[submodule "external/istar-common"]
+	path = external/istar-common
+	url = https://github.com/Istarlabs/istar-common.git
